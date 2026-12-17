@@ -19,6 +19,7 @@ analysis-output/
 /artifacts/
 
 # Local IDE configuration and device/flashing logs.
+.DS_Store
 .idea/
 /log/
 /_testlogs/
