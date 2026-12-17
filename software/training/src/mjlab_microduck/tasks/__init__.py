@@ -76,6 +76,19 @@ from .microduck_balance_env_cfg import (
     MicroduckBalanceRlCfg,
     make_microduck_balance_env_cfg,
 )
+from .microduck_turn_env_cfg import (
+    TURN_TASK,
+    MicroduckTurnRlCfg,
+    make_microduck_turn_env_cfg,
+)
+
+register_mjlab_task(
+    task_id=TURN_TASK,
+    env_cfg=make_microduck_turn_env_cfg(),
+    play_env_cfg=make_microduck_turn_env_cfg(play=True),
+    rl_cfg=MicroduckTurnRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
 
 register_mjlab_task(
     task_id="Mjlab-Balance-Flat-MicroDuck-HD1910",

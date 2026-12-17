@@ -34,6 +34,7 @@ uv run --frozen train Mjlab-Velocity-Flat-MicroDuck-HD1910 \
 |---|---|
 | `Mjlab-Velocity-Flat-MicroDuck-HD1910` | HD1910 平地速度任务 |
 | `Mjlab-Velocity-Rough-MicroDuck-HD1910` | HD1910 地形速度任务 |
+| `Mjlab-TurnInPlace-Flat-MicroDuck-HD1910` | [平脚原地左右转，摇杆回中站稳](docs/hd1910-turn.md) |
 
 当前是仿真接入基线，尚无本机实测通过的走路策略。质量惯量仍沿用原版 Microduck
 仿真值；后续需要结合飞特实机校正，并核对零位、方向、限位、供电、IMU 和通信时序。
@@ -49,6 +50,7 @@ uv run --frozen train Mjlab-Velocity-Flat-MicroDuck-HD1910 \
 ```bash
 uv run --frozen --with pytest python -m pytest -q \
   tests/test_hd1910_cfg.py tests/test_hd1910_rollout.py \
+  tests/test_turn_in_place.py \
   tests/test_ground_pick_cfg.py tests/test_nan_guard.py tests/test_obs_nan_guard.py \
   tests/test_hf_source_snapshot.py
 ```

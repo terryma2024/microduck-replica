@@ -3839,6 +3839,39 @@ def air_time_adaptive(
     return reward * active
 
 
+def turn_bias_cost(
+    env: ManagerBasedRlEnv,
+    command_name: str = "twist",
+    tau_s: float = 0.25,
+    drift_gain: float = 10.0,
+    relative_yaw_gain: float = 0.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Penalize sustained horizontal drift and signed yaw-rate error.
+
+    Average in world coordinates so lateral sway can cancel over a step.
+    Average the error itself so changing direction or releasing the stick
+    incurs no penalty when tracked correctly. Reset history per world.
+    """
+    data = env.scene[asset_cfg.name].data
+    cmd = env.command_manager.get_command(command_name)
+    error = torch.cat((data.root_link_lin_vel_w[:, :2],
+                       data.root_link_ang_vel_w[:, 2:3] - cmd[:, 2:3]), dim=1)
+    if not hasattr(env, "_turn_bias"):
+        env._turn_bias = torch.zeros_like(error)
+    env._turn_bias.masked_fill_((env.episode_length_buf <= 1)[:, None], 0.0)
+    env._turn_bias.lerp_(error, 1.0 - math.exp(-env.step_dt / tau_s))
+    drift = torch.linalg.vector_norm(env._turn_bias[:, :2], dim=1)
+    yaw = env._turn_bias[:, 2].abs()
+    cost = (drift_gain * drift + yaw).clamp(max=3.0)
+    if relative_yaw_gain:
+        # Fine stick inputs otherwise pay very little for standing still.
+        # A soft floor bounds the gain at center and a cap limits fall costs.
+        relative = yaw / (0.25 + cmd[:, 2].abs())
+        cost = cost + relative_yaw_gain * relative.clamp(max=1.5)
+    return cost
+
+
 def stillness_at_zero_command(
     env: ManagerBasedRlEnv,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
