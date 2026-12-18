@@ -1,0 +1,501 @@
+diff --git a/robotd/src/control.rs b/robotd/src/control.rs
+index 0d7a73a19b5739c046f5a2e02c5f81985f08f3f3..75dd49f4060897604347fa2e2b845d21de7bb8ea 100644
+--- a/robotd/src/control.rs
++++ b/robotd/src/control.rs
+@@ -308,8 +308,44 @@ impl std::fmt::Display for Driving {
+     }
+ }
+
++/// Keep the turn through the first second of zero input at 50 Hz.
++/// The original walk network still owns idle and combined movement.
++#[derive(Default, Clone, Copy)]
++struct TurnGate {
++    remaining: u8,
++    active: bool,
++}
++
++impl TurnGate {
++    fn select(&mut self, pad: Option<[f64; 3]>, applied: [f64; 3]) -> Option<f64> {
++        self.active = false;
++        if let Some([0.0, 0.0, yaw]) = pad
++            && yaw.is_finite()
++            && applied[0].abs() < 0.003
++            && applied[1].abs() < 0.003
++            && applied[2].is_finite()
++        {
++            if yaw != 0.0 {
++                self.remaining = 50;
++                self.active = true;
++                return Some(applied[2].clamp(-1.5, 1.5));
++            }
++            if self.remaining > 0 {
++                self.remaining -= 1;
++                self.active = true;
++                return Some(0.0);
++            }
++        }
++        self.remaining = 0;
++        None
++    }
++}
++
+ pub struct Controller {
+     policy: Policy,
++    flat_turn: Option<Box<Policy>>,
++    pub pad_target: Option<[f64; 3]>,
++    turn: TurnGate,
+     tuning: Tuning,
+     skills: SkillTuning,
+     // Rebuilt with every successful controller replacement, never on a tick.
+@@ -352,6 +388,47 @@ pub struct Controller {
+ }
+
+ impl Controller {
++    pub fn turning(&self) -> bool {
++        self.turn.active
++    }
++
++    pub fn load_flat_turn(&mut self, path: std::path::PathBuf) -> Result<(), PolicyError> {
++        const SHA: &str = "60fde675217f0b0b72c6dc33eca11426806ec84156a636984bd2c3f00e54ba9b";
++        const WALK: &str = "1cbf8730eadd75a5704332c9f3c10f60bfa9412135b907831c9dbd731ce1795f";
++        if !self
++            .policy
++            .loaded_model(Net::Walk)
++            .is_some_and(|m| m.sha256 == WALK)
++            || !self
++                .policy
++                .contract(Net::Walk)
++                .is_some_and(|c| c.firmware_p == 5 && contractless_home_blocked(&c.home).is_none())
++        {
++            return Err(PolicyError::Inference(
++                "incompatible walk, HOME or P for HD1910 turn".into(),
++            ));
++        }
++        let paths = duck_control::policy::PolicyPaths {
++            walk: path,
++            ..Default::default()
++        };
++        let turn = Policy::load(&paths, 0.0)?;
++        if turn.contract(Net::Walk).is_some()
++            || !turn
++                .loaded_model(Net::Walk)
++                .is_some_and(|m| m.sha256 == SHA)
++        {
++            return Err(PolicyError::Inference(
++                "expected HD1910 fine turn 7998".into(),
++            ));
++        }
++        std::sync::Arc::make_mut(&mut self.loaded_models)["flat_turn"] =
++            serde_json::json!(turn.loaded_model(Net::Walk));
++        self.flat_turn = Some(Box::new(turn));
++        tracing::info!(sha256 = SHA, "HD1910 right-stick flat turn ready");
++        Ok(())
++    }
++
+     #[allow(dead_code)] // Read-only contract APIs are integrated by the later daemon slice.
+     pub fn applied_action_scale(&self) -> Option<f64> {
+         self.applied_action_scale
+@@ -366,6 +443,7 @@ impl Controller {
+     #[allow(dead_code)]
+     pub fn active_uniform_profile(&self) -> bool {
+         self.applied_action_scale.is_some()
++            && !self.turning()
+             && self.last_net == Some(Net::Walk)
+             && self
+                 .policy
+@@ -384,6 +462,9 @@ impl Controller {
+     }
+     #[allow(dead_code)]
+     pub fn active_model(&self) -> Option<&duck_control::policy::LoadedModel> {
++        if self.turning() {
++            return self.flat_turn.as_ref()?.loaded_model(Net::Walk);
++        }
+         self.last_net.and_then(|n| self.policy.loaded_model(n))
+     }
+     pub fn new(policy: Policy, tuning: Tuning, skills: SkillTuning) -> Self {
+@@ -395,6 +476,9 @@ impl Controller {
+         }
+         Self {
+             policy,
++            flat_turn: None,
++            pad_target: None,
++            turn: TurnGate::default(),
+             tuning,
+             skills,
+             loaded_models: std::sync::Arc::new(loaded_models),
+@@ -459,6 +543,9 @@ impl Controller {
+     /// pose on a constant flag, and any sitstand network asked to hold it holds it.
+     pub fn carry_over(&mut self, from: &Controller) {
+         self.policy.carry_over(&from.policy);
++        if self.flat_turn.is_some() && from.flat_turn.is_some() {
++            self.turn = from.turn;
++        }
+         self.last_action = from.last_action;
+         self.previous = from.previous;
+         self.ground_pick = from.ground_pick;
+@@ -480,6 +567,8 @@ impl Controller {
+     /// it was before. Recurrent networks also discard their episode memory.
+     pub fn reset(&mut self) {
+         self.policy.reset();
++        self.turn = TurnGate::default();
++        self.pad_target = None;
+         self.last_action = [0.0; NUM_JOINTS];
+         self.previous = None;
+         self.contract_previous = None;
+@@ -504,6 +593,8 @@ impl Controller {
+     /// the caller holds it there, and the next Start hands it back to the sitstand network
+     /// rather than to a gait that would try to walk out of a chair.
+     pub fn stop_moves(&mut self) {
++        self.turn = TurnGate::default();
++        self.pad_target = None;
+         self.ground_pick = None;
+         self.active = None;
+         self.sit_settle = 0.0;
+@@ -890,7 +981,25 @@ impl Controller {
+             }
+         };
+
+-        let contract = self.policy.contract(net);
++        // This is a walk variant, never a timed trick. The safety machinery
++        // sees normal locomotion. Feed the same raw action history both ways.
++        let target = self
++            .pad_target
++            .take()
++            .filter(|_| self.flat_turn.is_some() && net == Net::Walk && !body_active);
++        let yaw = self.turn.select(target, effective.twist);
++        let (policy, effective, label) = match (yaw, self.flat_turn.as_deref_mut()) {
++            (Some(yaw), Some(turn)) => {
++                let command = Command {
++                    twist: [0.0, 0.0, yaw],
++                    mouth: effective.mouth,
++                    ..Command::default()
++                };
++                (turn, command, "flat_turn".into())
++            }
++            _ => (&mut self.policy, effective, label),
++        };
++        let contract = policy.contract(net);
+         let home = contract.map_or(DEFAULT_POSITION, |c| c.home);
+         let contract_scale = contract.map_or(1.0, |c| c.scale);
+         let training_action_scale = contract.map_or(1.0, |c| c.training_action_scale);
+@@ -899,7 +1008,10 @@ impl Controller {
+         let target_filter_passthrough = contract.is_some_and(|c| c.target_filter_passthrough);
+         let unfiltered_joint_walk =
+             net == Net::Walk && contract.is_some_and(|c| c.is_unfiltered_joint_walk());
+-        let uniform = if net == Net::Walk {
++        let uniform = if yaw.is_some() {
++            // The calibrated model trains HOME + raw action. No target EMA.
++            Some((1.0, 1.0, 1.0))
++        } else if net == Net::Walk {
+             contract
+                 .and_then(|c| c.runtime_execution_profile.as_ref())
+                 .map(|p| (p.action_scale, p.head_lowpass, p.legs_lowpass))
+@@ -933,7 +1045,7 @@ impl Controller {
+         let standing_tuned = matches!(net, Net::Stand)
+             || (matches!(net, Net::Skill(_) | Net::SitStand)
+                 && !seated
+-                && self.policy.will_stand(effective.twist_magnitude()));
++                && policy.will_stand(effective.twist_magnitude()));
+         let (scale, gain) = match net {
+             Net::Skill(index) => skill_tuning(
+                 &self.tuning,
+@@ -991,7 +1103,11 @@ impl Controller {
+             },
+             |(_, head, legs)| (head, legs),
+         );
+-        let runtime_scale = base_scale * scale_mult;
++        let runtime_scale = if yaw.is_some() {
++            1.0
++        } else {
++            base_scale * scale_mult
++        };
+         let scale = contract_scale * runtime_scale;
+
+         // The held pose precedes this inference, so use this tick's complete mapping.
+@@ -1011,7 +1127,7 @@ impl Controller {
+         };
+         // The layout is the network's, asked of the network about to run, so a legacy gait and a
+         // mouth-family skill each see their own.
+-        let family = self.policy.family(net);
++        let family = policy.family(net);
+         let mut observation = Observation::build(
+             family,
+             &sensors.imu,
+@@ -1025,7 +1141,7 @@ impl Controller {
+         if body_padding {
+             observation = observation.with_body_padding();
+         }
+-        let action = self.policy.infer(&observation, net)?;
++        let action = policy.infer(&observation, net)?;
+         self.last_net = Some(net);
+         self.pending_pose = None;
+         self.applied_action_scale = Some(runtime_scale);
+@@ -1084,7 +1200,7 @@ impl Controller {
+             targets,
+             label,
+             gain,
+-            busy: self.busy(),
++            busy: self.busy() || self.turning(),
+             drives_mouth,
+         })
+     }
+@@ -2159,3 +2275,115 @@ mod migration_joint_uniform_tests;
+ #[cfg(test)]
+ #[path = "migration_unfiltered_skill_tests.rs"]
+ mod migration_unfiltered_skill_tests;
++
++#[cfg(test)]
++mod flat_turn_tests {
++    use super::*;
++
++    #[test]
++    fn right_stick_and_release() {
++        let mut gate = TurnGate::default();
++        assert_eq!(gate.select(Some([0.; 3]), [0.; 3]), None);
++        for yaw in [0.45, 1.7, -0.45, -1.7] {
++            let v = [0., 0., yaw];
++            assert_eq!(gate.select(Some(v), v), Some(yaw.clamp(-1.5, 1.5)));
++        }
++        for _ in 0..50 {
++            assert_eq!(gate.select(Some([0.; 3]), [0., 0., -0.1]), Some(0.0));
++        }
++        assert_eq!(gate.select(Some([0.; 3]), [0.; 3]), None);
++        for blocked in [
++            None,
++            Some([0.1, 0., 1.]),
++            Some([0., 0.01, 1.]),
++            Some([0., 0., f64::NAN]),
++        ] {
++            let v = [0., 0., 0.5];
++            assert_eq!(gate.select(Some(v), v), Some(0.5));
++            assert_eq!(gate.select(blocked, v), None);
++            assert_eq!(gate.select(Some([0.; 3]), [0.; 3]), None);
++            assert_eq!(gate.select(Some(v), [0.03, 0., 0.5]), None);
++        }
++    }
++
++    #[test]
++    fn pad_source_travels_with_twist() {
++        let intents = crate::intents::Intents::new();
++        for name in ["padd", "studio", "padd", "autod"] {
++            intents.set_twist_from([0., 0., 0.6], Some(name.into()));
++            assert_eq!(intents.snapshot().from_pad, name == "padd");
++        }
++        intents.set_twist_from([0., 0., 0.6], Some("padd".into()));
++        intents.set_twist([0.; 3]);
++        assert!(!intents.snapshot().from_pad);
++    }
++
++    #[test]
++    #[ignore = "requires TEST_WALK, TEST_TURN and ONNX Runtime"]
++    fn real_networks_match_reference() {
++        use duck_control::policy::PolicyPaths;
++        let paths = |key| PolicyPaths {
++            walk: std::path::PathBuf::from(std::env::var_os(key).unwrap()),
++            ..Default::default()
++        };
++        let walk = Policy::load(&paths("TEST_WALK"), 0.05).unwrap();
++        let mut c = Controller::new(walk, Tuning::default(), SkillTuning::default());
++        let mut reference = Policy::load(&paths("TEST_TURN"), 0.).unwrap();
++        c.load_flat_turn(paths("TEST_TURN").walk).unwrap();
++        let sensors = duck_control::Sensors {
++            positions: DEFAULT_POSITION,
++            ..Default::default()
++        };
++        let mut cmd = Command::default();
++        for (pad, body, expected) in [
++            (None, false, "walk"),
++            (Some([0., 0., 0.5]), false, "flat_turn"),
++            (Some([0., 0., -0.6]), false, "flat_turn"),
++            (Some([0.; 3]), false, "flat_turn"),
++            (Some([0.1, 0., -0.6]), false, "walk"),
++            (Some([0., 0., -0.6]), true, "walk"),
++            (Some([0., 0., 0.6]), false, "flat_turn"),
++            (None, false, "walk"),
++        ] {
++            cmd.twist = pad.unwrap_or([0., 0., 0.5]);
++            cmd.head[1] = 0.07;
++            let prev = c.last_action;
++            c.pad_target = pad;
++            let step = c.step(&sensors, &cmd, body, 0.02, 0.94).unwrap();
++            assert_eq!(step.label, expected);
++            if expected == "flat_turn" {
++                let clean = Command {
++                    twist: cmd.twist,
++                    ..Default::default()
++                };
++                let obs = Observation::build(
++                    duck_control::obs::Family::Legacy,
++                    &sensors.imu,
++                    &sensors.positions,
++                    &sensors.velocities,
++                    &DEFAULT_POSITION,
++                    &prev,
++                    &clean,
++                );
++                let action = reference.infer(&obs, Net::Walk).unwrap();
++                let (targets, _) = apply_action_from(&DEFAULT_POSITION, &action, 1.);
++                assert_eq!(targets, step.targets);
++                assert_eq!(c.applied_action_scale(), Some(1.));
++                assert_eq!(c.active_target_filters(), (1., 1.));
++                assert_eq!(
++                    c.active_model().unwrap().sha256,
++                    c.loaded_models()["flat_turn"]["sha256"]
++                );
++                assert!(!c.busy());
++            } else {
++                assert_eq!(c.active_target_filters(), (0.5, 0.7));
++                assert_eq!(
++                    c.active_model().unwrap().sha256,
++                    c.loaded_models()["walk"]["sha256"]
++                );
++            }
++        }
++        c.reset();
++        assert!(!c.turning());
++    }
++}
+diff --git a/robotd/src/intents.rs b/robotd/src/intents.rs
+index fdec3d5370258ad1c21cd2f5e9daa8a9b0e49897..d0d0878cfecc1740f49164ed644db6282dcbb5e3 100644
+--- a/robotd/src/intents.rs
++++ b/robotd/src/intents.rs
+@@ -145,7 +145,9 @@ pub enum WheeeHold {
+ pub struct Intents {
+     /// Epoch for every stamp. `Instant` so the clock cannot run backwards under us.
+     epoch: Instant,
+-    twist: ArcSwap<Stamped<[f64; 3]>>,
++    // Include the pad bit in the same atomic sample. The display name below
++    // is observational and can race an unrelated writer.
++    twist: ArcSwap<Stamped<([f64; 3], bool)>>,
+     /// Who filled the twist slot, by their `hello` name. Its own slot rather than part of the
+     /// twist's, because only the connection handler knows the name and every other writer
+     /// (`robot.stop`, the loop's own stops) would otherwise have to invent one. Set in the same
+@@ -289,6 +291,7 @@ pub struct Snapshot {
+     /// Age of the most recent *twist*, which is what the deadman guards. A stale head pose
+     /// is harmless; a stale velocity walks the robot into a wall.
+     pub twist_age: Duration,
++    pub from_pad: bool,
+     /// How long since the head was last commanded — by anyone. The idle sweep waits on it, so a
+     /// client steering the head is never fought.
+     pub head_age: Duration,
+@@ -318,7 +321,7 @@ impl Intents {
+             // maximally stale and the deadman holds the robot still. Starting "fresh" would
+             // mean a robot that briefly believes it has a live driver.
+             twist: ArcSwap::from_pointee(Stamped {
+-                value: [0.0; 3],
++                value: ([0.0; 3], false),
+                 at_us: 0,
+             }),
+             twist_source: ArcSwapOption::empty(),
+@@ -361,16 +364,20 @@ impl Intents {
+
+     pub fn set_twist(&self, twist: [f64; 3]) {
+         self.twist.store(Arc::new(Stamped {
+-            value: twist,
++            value: (twist, false),
+             at_us: self.now_us(),
+         }));
+     }
+
+     /// The twist, and the name of the client that sent it.
+     pub fn set_twist_from(&self, twist: [f64; 3], source: Option<Arc<str>>) {
++        let from_pad = source.as_deref() == Some("padd");
+         self.twist_source
+             .store(source.map(|name| Arc::new(name.to_string())));
+-        self.set_twist(twist);
++        self.twist.store(Arc::new(Stamped {
++            value: (twist, from_pad),
++            at_us: self.now_us(),
++        }));
+     }
+
+     /// Who sent the twist now in the slot, by `hello` name — published as `move.source`. Read
+@@ -830,7 +837,7 @@ impl Intents {
+         let enabled = self.enabled.load(Ordering::Relaxed);
+         Snapshot {
+             command: Command {
+-                twist: twist.value,
++                twist: twist.value.0,
+                 head: head.value,
+                 // The loop owns the smoothing that turns the pose intent into this block;
+                 // the raw target travels in `pose` below. Nominal zero is the trained
+@@ -840,6 +847,7 @@ impl Intents {
+                 // intent in `mouth` below among them — see `mouth_command` there.
+                 mouth: 0.0,
+             },
++            from_pad: twist.value.1,
+             twist_age: Duration::from_micros(now.saturating_sub(twist.at_us)),
+             head_age: Duration::from_micros(now.saturating_sub(head.at_us)),
+             head_alpha: Some(f64::from_bits(
+diff --git a/robotd/src/main.rs b/robotd/src/main.rs
+index 46df6088827406d364b40f9de1e25370b9290ac8..05c0a9ba3c939d281a58bee4629edb4c4deda3c1 100644
+--- a/robotd/src/main.rs
++++ b/robotd/src/main.rs
+@@ -3004,7 +3004,13 @@ fn try_controller_for(
+                     limp_fall,
+                     "policy loaded"
+                 );
+-                let controller = Controller::new(policy, tuning, skills);
++                let mut controller = Controller::new(policy, tuning, skills);
++                if policy_cfg.mode == Mode::Walk
++                    && let Some(path) = std::env::var_os("MICRODUCK_FLAT_TURN")
++                    && let Err(error) = controller.load_flat_turn(path.into())
++                {
++                    tracing::error!(%error, "flat turn unavailable; preserving normal walk");
++                }
+                 Ok(Some(controller))
+             }
+             Err(e) => Err(e),
+@@ -3715,6 +3721,7 @@ async fn control_loop<T: RobotIo>(
+                 if let Some(twist) = drive.twist
+                     && !client_twist
+                 {
++                    snapshot.from_pad = false;
+                     snapshot.command.twist = twist;
+                     // A live driver for the deadman's purposes: the dot is as fresh as `[laser]
+                     // memory_ms` allows, and the reader drops it the moment `mediad` goes quiet.
+@@ -3781,6 +3788,7 @@ async fn control_loop<T: RobotIo>(
+                 if let Some(twist) = drive.twist
+                     && !client_twist
+                 {
++                    snapshot.from_pad = false;
+                     snapshot.command.twist = twist;
+                     // Live for the deadman: the ball is as fresh as `[soccer] memory_ms` allows,
+                     // and the search turn stops the moment autonomous is switched off.
+@@ -3835,6 +3843,7 @@ async fn control_loop<T: RobotIo>(
+                 if let Some(twist) = drive.twist
+                     && !client_twist
+                 {
++                    snapshot.from_pad = false;
+                     snapshot.command.twist = twist;
+                     // Live for the deadman: the target is as fresh as `[follow] memory_ms`
+                     // allows, and the reader drops it the moment `mediad` goes quiet.
+@@ -4999,6 +5008,11 @@ async fn control_loop<T: RobotIo>(
+         {
+             ramp(ema, target, cmd_alpha, accel, period.as_secs_f64());
+         }
++        // Release goes to an exact zero on the first centred frame. Do not
++        // leak the walk command filter's residual yaw back into the next mode.
++        if twist_target[2] == 0.0 && controller.as_ref().is_some_and(|c| c.turning()) {
++            twist_ema[2] = 0.0;
++        }
+         let head_rate = snapshot.head_alpha.unwrap_or(head_alpha);
+         for (ema, target) in head_ema.iter_mut().zip(gated.head) {
+             slew(ema, target, head_rate);
+@@ -5581,6 +5595,16 @@ async fn control_loop<T: RobotIo>(
+                     roller_heading.reset();
+                     command
+                 };
++                // After manual/automatic arbitration and the deadman. Scripts,
++                // homing, recovery, held poses and other clients keep their paths.
++                controller.pad_target = (snapshot.from_pad
++                    && policy_cfg.mode == Mode::Walk
++                    && !safety.fallen()
++                    && !home_recovery
++                    && !in_limp_fall
++                    && !snapshot.pose.active
++                    && gated.head == [0.0; 4])
++                    .then_some(twist_target);
+                 match controller.step(sensors, &adapted, snapshot.pose.active, dt, scale_mult) {
+                     Ok(step) => {
+                         policy_mouth = step.drives_mouth;

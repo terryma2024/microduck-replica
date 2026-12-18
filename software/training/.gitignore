@@ -21,6 +21,7 @@ agents
 *.pch
 nohup.out
 *.onnx
+!/policies/hd1910-turn-fine-7998/turn-fine-final.onnx
 beyondmimic_motions/
 artifacts/
 *.npz

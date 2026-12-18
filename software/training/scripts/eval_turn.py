@@ -11,7 +11,7 @@ from mjlab_microduck.turn_metrics import (
 )
 
 
-def rollout(path, targets, seed):
+def rollout(path, targets, seed, *, surface=None, feet=None):
     import onnx
     import onnxruntime as ort
     import torch
@@ -26,7 +26,12 @@ def rollout(path, targets, seed):
     inp, = model.get_inputs()
     out, = model.get_outputs()
     assert inp.shape == [1, 61] and out.shape == [1, 14]
-    cfg = load_env_cfg(TURN_TASK)
+    if surface is None:
+        cfg = load_env_cfg(TURN_TASK)
+    else:
+        from mjlab_microduck.tasks.microduck_turn_step_env_cfg import STEP_TURN_TASK
+        cfg = load_env_cfg(STEP_TURN_TASK)
+        cfg.events["turn_surface"].params["surface"] = surface
     cfg.scene.num_envs = targets.shape[1]
     cfg.seed = seed
     cfg.events.pop("push_robot", None)
@@ -48,6 +53,11 @@ def rollout(path, targets, seed):
         cmd = env.command_manager.get_command("twist")
         target = torch.tensor(targets, device=env.device, dtype=torch.float32)
         qs, dones = [env.sim.data.qpos.clone()], []
+        if feet is not None:
+            from mjlab_microduck.tasks.mdp import turn_sole_heights
+            robot = env.scene["robot"]
+            hip = robot.find_joints("left_hip_yaw")[0][0]
+            samples = []
         for step in range(len(targets)):
             cmd[:, 2] = target[step]
             # Observations are assembled at the end of the previous physics step.
@@ -60,6 +70,20 @@ def rollout(path, targets, seed):
             obs, _, terminated, truncated, _ = env.step(torch.from_numpy(actions))
             dones.append(terminated | truncated)
             qs.append(env.sim.data.qpos.clone())
+            if feet is not None:
+                sensor = env.scene.sensors["feet_ground_contact"].data
+                sites = env._turn_sites
+                samples.append(torch.cat((
+                    turn_sole_heights(env), sensor.found > 0, sensor.force.norm(dim=-1),
+                    robot.data.site_lin_vel_w[:, sites, :2].norm(dim=-1),
+                    robot.data.site_ang_vel_w[:, sites, 2].abs(),
+                    robot.data.joint_pos[:, hip:hip+1],
+                ), dim=1))
+        if feet is not None:
+            trace = torch.stack(samples).cpu().numpy()
+            for i, name in enumerate(("sole_z", "contact", "force_n", "speed_xy", "spin_z")):
+                feet[name] = trace[:, :, i*2:i*2+2]
+            feet["left_hip_yaw"] = trace[:, :, -1]
         return torch.stack(qs).cpu().numpy(), torch.stack(dones).cpu().numpy()
     finally:
         env.close()
@@ -71,6 +95,8 @@ def main():
     p.add_argument("--trials", type=int, default=32, help="Worlds per joystick input")
     p.add_argument("--seed", type=int, default=123)
     p.add_argument("--save-traces", action="store_true")
+    p.add_argument("--surface", choices=("floor", "mat"),
+                   help="Use the step-turn task with calibrated limits and one surface")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--calibrate", action="store_true",
                       help="Sweep 31 commands and write a separate calibrated ONNX copy")
@@ -79,11 +105,13 @@ def main():
     args = p.parse_args()
     if args.trials <= 0:
         p.error("trials must be positive")
+    if args.surface and args.calibrate:
+        p.error("Calibrate separately after comparing both surfaces")
     if args.sequence:
         signs = np.repeat([1., -1.], args.trials)
         targets = np.concatenate([np.full(seconds * HZ, rate) for seconds, rate in SEQUENCE])
         targets = targets[:, None] * signs
-        qpos, done = rollout(args.policy, targets, args.seed)
+        qpos, done = rollout(args.policy, targets, args.seed, surface=args.surface)
         report = summarize_sequence(qpos, done, signs)
         suffix = "sequence"
         traces = dict(targets=targets)
@@ -92,11 +120,19 @@ def main():
         rates = np.repeat(commands, args.trials)
         targets = np.zeros((END, len(rates)))
         targets[START:RELEASE] = rates
-        qpos, done = rollout(args.policy, targets, args.seed)
+        feet = {} if args.surface else None
+        qpos, done = rollout(args.policy, targets, args.seed, surface=args.surface, feet=feet)
         report = summarize(qpos, done, rates)
         report.update(start_step=START, release_step=RELEASE)
         suffix = "sweep" if args.calibrate else "seed"
         traces = dict(rates=rates)
+        if feet is not None:
+            from mjlab_microduck.turn_metrics import summarize_footwork
+            report["footwork"] = summarize_footwork(qpos, done, rates, **feet)
+            traces.update(feet)
+    if args.surface:
+        report["surface"] = args.surface
+        suffix = f"{args.surface}.{suffix}"
     report.update(sha256=hashlib.sha256(args.policy.read_bytes()).hexdigest(),
                   seed=args.seed, hz=HZ, end_step=len(targets), pushes=False)
     output = args.policy.with_suffix(f".{suffix}{args.seed}.json")

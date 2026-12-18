@@ -1,0 +1,114 @@
+{
+  "bindings": {
+    "dd": {
+      "code": 17,
+      "kind": "axis_button",
+      "value": 1
+    },
+    "dl": {
+      "code": 16,
+      "kind": "axis_button",
+      "value": -1
+    },
+    "dr": {
+      "code": 16,
+      "kind": "axis_button",
+      "value": 1
+    },
+    "du": {
+      "code": 17,
+      "kind": "axis_button",
+      "value": -1
+    },
+    "east": {
+      "code": 305,
+      "kind": "key"
+    },
+    "home": {
+      "code": 316,
+      "kind": "key"
+    },
+    "l3": {
+      "code": 317,
+      "kind": "key"
+    },
+    "lb": {
+      "code": 310,
+      "kind": "key"
+    },
+    "lt": {
+      "code": 312,
+      "kind": "key"
+    },
+    "lx": {
+      "center": 128,
+      "code": 0,
+      "deadzone": 0.1,
+      "invert": false,
+      "kind": "axis",
+      "max": 255,
+      "min": 0
+    },
+    "ly": {
+      "center": 128,
+      "code": 1,
+      "deadzone": 0.1,
+      "invert": false,
+      "kind": "axis",
+      "max": 255,
+      "min": 0
+    },
+    "north": {
+      "code": 307,
+      "kind": "key"
+    },
+    "r3": {
+      "code": 318,
+      "kind": "key"
+    },
+    "rb": {
+      "code": 311,
+      "kind": "key"
+    },
+    "rt": {
+      "code": 313,
+      "kind": "key"
+    },
+    "rx": {
+      "center": 128,
+      "code": 2,
+      "deadzone": 0.1,
+      "invert": false,
+      "kind": "axis",
+      "max": 255,
+      "min": 0
+    },
+    "ry": {
+      "center": 128,
+      "code": 5,
+      "deadzone": 0.1,
+      "invert": false,
+      "kind": "axis",
+      "max": 255,
+      "min": 0
+    },
+    "select": {
+      "code": 314,
+      "kind": "key"
+    },
+    "south": {
+      "code": 304,
+      "kind": "key"
+    },
+    "start": {
+      "code": 315,
+      "kind": "key"
+    },
+    "west": {
+      "code": 308,
+      "kind": "key"
+    }
+  },
+  "name": "GameSir Nova Vision - Z/RZ",
+  "schema": 1
+}

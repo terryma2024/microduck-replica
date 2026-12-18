@@ -50,6 +50,75 @@ def summarize(qpos, done, rates):
                 by_command=groups)
 
 
+def summarize_footwork(qpos, done, rates, *, sole_z, contact, force_n,
+                       speed_xy, spin_z, left_hip_yaw):
+    """Median trial measurements. Trace row t is the result of physics step t.
+
+    A completed step needs continuous single support >=60 ms and >=4 mm
+    whole-sole clearance, followed by touchdown. Count even low swings in
+    the peak statistics. Limit per-step yaw to pairs of alternating landings.
+    """
+    valid, _, yaw, _ = _measure(qpos, done)
+    contact = contact.astype(bool)
+    loaded = contact & (force_n >= .5)
+    swing = ~contact & loaded[..., ::-1]
+    rows = []
+    for command in np.unique(rates):
+        trials = np.flatnonzero(valid & (rates == command))
+        metrics = {}
+
+        def record(name, number):
+            if number is not None:
+                metrics.setdefault(name, []).append(number)
+
+        for i in trials:
+            window = (slice(START, RELEASE), i)
+            z = sole_z[window] * 1000
+            support = loaded[window]
+            both = support.all(axis=1)
+            record("max_clearance_mm", z.max())
+            record("supported_lift_10mm_fraction", (swing[window] & (z >= 10)).any(1).mean())
+            record("double_support_spin_s",
+                   (both & (spin_z[window].max(axis=1) > .5)).sum() / HZ)
+            record("loaded_foot_path_cm", (speed_xy[window] * support).sum() * 100 / HZ)
+            record("double_support_after_release_fraction",
+                   loaded[RELEASE + 13:RELEASE + HZ, i].all(axis=1).mean())
+            hip = left_hip_yaw[window]
+            freqs = np.fft.rfftfreq(len(hip), 1 / HZ)
+            spectrum = abs(np.fft.rfft((hip - hip.mean()) * np.hanning(len(hip))))
+            band = (freqs >= 1) & (freqs <= 12)
+            if np.ptp(hip) > 1e-4:
+                record("left_hip_peak_hz", freqs[band][spectrum[band].argmax()])
+            events = []
+            peaks = []
+            for side in range(2):
+                edges = np.diff(swing[window][:, side].astype(int), prepend=0, append=0)
+                for a, b in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
+                    if b >= len(z) or not contact[START + b, i, side]:
+                        continue
+                    peak = z[a:b, side].max()
+                    peaks.append(peak)
+                    if b - a >= 3 and peak >= 4:
+                        events.append((b, side, b - a))
+            events.sort()
+            record("step_count", len(events))
+            record("swing_count", len(peaks))
+            if peaks:
+                record("swing_peak_mm", np.median(peaks))
+            if events:
+                record("step_duration_ms", np.median([e[2] for e in events]) * 1000 / HZ)
+            if len(events) >= 2:
+                pairs = [(a[0], b[0]) for a, b in zip(events, events[1:]) if a[1] != b[1]]
+                record("alternating_fraction", len(pairs) / (len(events) - 1))
+                if pairs and command:
+                    angles = [yaw[START+b+1, i] - yaw[START+a+1, i] for a, b in pairs]
+                    record("yaw_per_step_deg", np.sign(command) * np.degrees(np.median(angles)))
+        rows.append(dict(command=float(command), completed=len(trials),
+                         medians={k: float(np.median(v)) for k, v in metrics.items()},
+                         samples={k: len(v) for k, v in metrics.items()}))
+    return rows
+
+
 def summarize_sequence(qpos, done, signs):
     """Require every segment to meet the same criteria, including the reversal."""
     valid, xy, yaw, _ = _measure(qpos, done)

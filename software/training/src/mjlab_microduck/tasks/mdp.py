@@ -3872,6 +3872,164 @@ def turn_bias_cost(
     return cost
 
 
+
+# HD1910 step turns. Contact geometry stays out of the actor observations.
+@requires_model_fields("geom_solref", "geom_solimp", "geom_friction")
+def turn_surface(env, env_ids, surface: str = "mixed"):
+    """A compliant contact approximation of a mat, not a measured foam model."""
+    if surface not in ("mixed", "floor", "mat"):
+        raise ValueError(surface)
+    ids = torch.arange(env.num_envs, device=env.device)
+    if env_ids is not None:
+        ids = ids[env_ids]
+    mat = ids % 2 == 1 if surface == "mixed" else torch.full_like(
+        ids, surface == "mat", dtype=torch.bool
+    )
+    if not hasattr(env, "_turn_mat"):
+        env._turn_mat = torch.zeros(env.num_envs, device=env.device, dtype=torch.bool)
+    env._turn_mat[ids] = mat
+    model = env.sim.mj_model
+    plane, = np.flatnonzero(model.geom_type == mujoco.mjtGeom.mjGEOM_PLANE)
+    robot = env.scene["robot"]
+    shoe_ids, site_ids = [], []
+    for side in ("left", "right"):
+        local = robot.find_geoms(f"{side}_foot_collision")[0][0]
+        shoe_ids.append(int(robot.indexing.geom_ids[local]))
+        site_ids.append(robot.find_sites(f"{side}_foot")[0][0])
+    env._turn_sites = site_ids
+    env._turn_soles = [(g, _turn_hull(model, g, env.device)) for g in shoe_ids]
+
+    # Write absolute values to both sides. Equal-priority contact pairs use
+    # max(friction) and mix solver parameters in MuJoCo Warp.
+    u, v = torch.rand((2, len(ids)), device=env.device)
+    mu = torch.where(mat, 1.15 + .45 * u, .75 + .5 * u)
+    time_constant = torch.where(mat, .027 + .006 * v, .02)
+    model_w = env.sim.model
+    for gid in (int(plane), *shoe_ids):
+        model_w.geom_friction[ids, gid, 0] = mu
+        model_w.geom_solref[ids, gid, 0] = time_constant
+        model_w.geom_solref[ids, gid, 1] = 1.
+        model_w.geom_solimp[ids, gid, 0] = torch.where(mat, .72, .90)
+        model_w.geom_solimp[ids, gid, 1] = torch.where(mat, .88, .95)
+        model_w.geom_solimp[ids, gid, 2] = torch.where(mat, .006, .001)
+
+
+def _turn_hull(model, gid, device):
+    """Only convex hull vertices can be lowest along the gravity axis."""
+    from scipy.spatial import ConvexHull
+
+    mesh = model.geom_dataid[gid]
+    start, count = model.mesh_vertadr[mesh], model.mesh_vertnum[mesh]
+    xyz = model.mesh_vert[start:start + count].astype(np.float64)
+    verts = xyz[ConvexHull(xyz).vertices]
+    return torch.tensor(verts.T.copy(), dtype=torch.float32, device=device)
+
+
+def turn_sole_heights(env):
+    """Minimum z of each sole above the undeformed plane, including toe and heel."""
+    sim = env.sim.data
+    z = []
+    for gid, vertices in env._turn_soles:
+        up = sim.geom_xmat[:, gid].reshape(-1, 3, 3)[:, 2]
+        z.append(sim.geom_xpos[:, gid, 2] + (up @ vertices).amin(dim=1))
+    return torch.stack(z, dim=1) - env.scene.terrain.env_origins[:, 2:3]
+
+
+class TurnStepClearance:
+    """Reward a finite-duration swing over a loaded foot, alternating at touchdown."""
+
+    def __init__(self, cfg, env):
+        self.last = torch.zeros((env.num_envs, 2), dtype=torch.bool, device=env.device)
+        self.pending = torch.zeros_like(self.last)
+
+    def reset(self, env_ids=None):
+        ids = slice(None) if env_ids is None else env_ids
+        self.last[ids] = False
+        self.pending[ids] = False
+
+    def duration_score(self, air):
+        return (air / .10).clamp(0., 1.) * ((.27 - air) / .07).clamp(0., 1.)
+
+    def score(self, heights, contact, force, air, active, upright, min_height, max_height):
+        # A toe tap cannot unlock the next full swing. A jump has no support.
+        loaded = contact & (force >= .5)
+        single = ~contact & loaded.flip(1) & active[:, None] & upright[:, None]
+        landed = self.pending & contact
+        self.last = torch.where(landed.any(1, keepdim=True), landed, self.last)
+        self.last &= active[:, None]
+        self.pending = single & (self.pending | ((air >= .06) & (heights >= .004)))
+        # Smooth shaping on the way up. No incentive to kick above the band
+        # or to hang indefinitely on one foot.
+        height = (heights / min_height).clamp(0., 1.) * (
+            1. - (heights - max_height).clamp_min(0.) / .015
+        ).clamp_min(0.)
+        duration = self.duration_score(air)
+        return (single * height * duration * torch.where(self.last, .1, 1.)).sum(1)
+
+    def __call__(self, env, min_height: float, max_height: float):
+        sensor = env.scene.sensors["feet_ground_contact"].data
+        z = turn_sole_heights(env)
+        cmd = env.command_manager.get_command("twist")[:, 2]
+        moving = cmd.abs() > .01
+        upright = env.scene["robot"].data.projected_gravity_b[:, 2] < -.94
+        contact = sensor.found > 0
+        force = sensor.force.norm(dim=-1)
+        score = self.score(
+            z, contact, force, sensor.current_air_time,
+            moving, upright, min_height, max_height,
+        )
+        # Scale down for fine stick inputs. Signed progress and speed are
+        # evaluated separately by turn_bias_cost over the tracking window.
+        lifted = (z >= min_height) & ~contact & (contact & (force >= .5)).flip(1)
+        env.extras["log"]["Metrics/turn_lift_10mm"] = (
+            (lifted.any(1) & upright & moving).float().sum()
+            / moving.float().sum().clamp_min(1.)
+        )
+        return score * (cmd.abs() / .4).clamp(max=1.)
+
+
+def turn_scuff_cost(env):
+    """Discourage loaded feet grinding against the ground and tiny toe taps."""
+    data = env.scene["robot"].data
+    sensor = env.scene.sensors["feet_ground_contact"]
+    contact = sensor.data.found > 0
+    spin = data.site_ang_vel_w[:, env._turn_sites, 2].abs()
+    speed = data.site_lin_vel_w[:, env._turn_sites, :2].norm(dim=-1)
+    slip = (speed / .12 + spin / 5.).clamp(max=2.)
+    brief = sensor.compute_first_contact(dt=env.step_dt) & (sensor.data.last_air_time < .08)
+    active = env.command_manager.get_command("twist")[:, 2].abs() > .01
+    return active * ((contact * slip).sum(1) + brief.float().sum(1))
+
+
+class TurnSettleCost:
+    """Allow the in-flight foot to finish, then require still double support."""
+
+    def __init__(self, cfg, env):
+        self.elapsed = torch.zeros(env.num_envs, device=env.device)
+        self.legs = env.scene["robot"].find_joints(
+            r"(left|right)_(hip_yaw|hip_roll|hip_pitch|knee|ankle)"
+        )[0]
+
+    def reset(self, env_ids=None):
+        self.elapsed[slice(None) if env_ids is None else env_ids] = 0.
+
+    def __call__(self, env):
+        idle = env.command_manager.get_command("twist")[:, 2].abs() <= .01
+        self.elapsed = (self.elapsed + env.step_dt) * idle
+        strength = ((self.elapsed - .12) / .14).clamp(0., 1.)
+        data = env.scene.sensors["feet_ground_contact"].data
+        supported = (data.found > 0) & (data.force.norm(dim=-1) >= .5)
+        quiet = env.scene["robot"].data.joint_vel[:, self.legs].square().sum(1)
+        return strength * ((.003 * quiet).clamp(max=2.) + (~supported).float().sum(1))
+
+
+def turn_goal_excess(env):
+    """Price only the portion the HD1910 driver cannot physically command."""
+    term = env.action_manager.get_term("joint_pos")
+    raw = term.raw_action * term.scale + term.offset
+    return (raw - term._processed_actions).abs().sum(1).clamp(max=3.)
+
+
 def stillness_at_zero_command(
     env: ManagerBasedRlEnv,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
@@ -4605,6 +4763,160 @@ class VelocityCommandCommandOnlyCfg(UniformVelocityCommandCfg):
 
     def build(self, env: ManagerBasedRlEnv) -> "VelocityCommandCommandOnly":
         return VelocityCommandCommandOnly(self, env)
+
+
+class FineTurnCommand(VelocityCommandCommandOnly):
+    """Sample paired stick movements and releases. Only the yaw input is smoothed."""
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.target = torch.zeros_like(self.time_left)
+        self.tap = torch.zeros_like(self.is_standing_env)
+        self.alpha = torch.ones_like(self.time_left)
+
+    def _resample_command(self, env_ids):
+        # Every trial starts at exact rest. Taps always return to zero. Longer
+        # holds sometimes reverse directly so the policy also learns transitions.
+        initial = self.command_counter[env_ids] == 0
+        prev = self.target[env_ids]
+        roll, bucket, mag, sign, duration, tap, smooth = torch.rand(
+            (7, len(env_ids)), device=self.device
+        )
+        idle = initial | ((prev != 0) & (self.tap[env_ids] | (roll < .75)))
+        direction = torch.where(prev != 0, -prev.sign(), torch.where(sign < .5, 1., -1.))
+        # Sample signs independently of the surface. Concentrate mass around
+        # the measured start-up gap without abandoning the full stick range.
+        speed = torch.where(bucket < .60, .12 + .38 * mag, .5 + mag)
+        speed = torch.where(bucket < .10, .30, speed)
+        speed = torch.where((bucket >= .10) & (bucket < .18), .45, speed)
+        speed = torch.where(bucket > .93, 1.5, speed)
+        short = ~idle & (tap < .32) & (prev == 0)
+        hold_s = torch.where(short, .28 + .28 * duration, 1.2 + 2.8 * duration)
+        self.time_left[env_ids] = torch.where(idle, .8 + .6 * duration, hold_s)
+        self.target[env_ids] = torch.where(idle, 0., speed * direction)
+        self.is_standing_env[env_ids] = idle
+        self.tap[env_ids] = short
+        self.alpha[env_ids] = torch.where(short | (smooth < .8), .2, 1.)
+        self.vel_command_b[env_ids, 2] *= ~idle
+        self.vel_command_w[env_ids, 2] = self.target[env_ids]
+
+    def _update_command(self):
+        # control.69 ramps twist on entry, but TurnGate snaps to zero on release.
+        yaw = self.vel_command_b[:, 2]
+        yaw.lerp_(self.target, self.alpha)
+        yaw.masked_fill_(self.is_standing_env, 0.)
+
+
+@_dataclass(kw_only=True)
+class FineTurnCommandCfg(VelocityCommandCommandOnlyCfg):
+    def build(self, env):
+        return FineTurnCommand(self, env)
+
+
+class FineTurnClearance(TurnStepClearance):
+    """Keep the same sole height band. Favor longer supported swings."""
+
+    def duration_score(self, air):
+        return (air / .14).clamp(0., 1.) * ((.32 - air) / .07).clamp(0., 1.)
+
+
+class TurnHeadingCost:
+    """Track signed heading change through the hold and first 0.7 s of rest."""
+
+    def __init__(self, cfg, env):
+        self.heading = torch.zeros(env.num_envs, device=env.device)
+        self.error = torch.zeros_like(self.heading)
+        self.rate = torch.zeros_like(self.heading)
+        self.release_age = torch.ones_like(self.heading)
+        self.recoil = torch.zeros_like(self.heading)
+        self.ready = torch.zeros_like(self.heading, dtype=torch.bool)
+
+    def reset(self, env_ids=None):
+        ids = slice(None) if env_ids is None else env_ids
+        self.ready[ids] = False
+        self.rate[ids] = 0.
+        self.release_age[ids] = 1.
+        self.error[ids] = self.recoil[ids] = 0.
+
+    def update(self, heading, cmd, dt):
+        delta = torch.where(self.ready, wrap_to_pi(heading - self.heading), 0.)
+        self.heading.copy_(heading)
+        self.ready.fill_(True)
+        moving = cmd != 0.
+        restart = moving & ((self.release_age > 0.) | (cmd * self.rate <= 0.))
+        self.release_age = torch.where(moving, 0., self.release_age + dt)
+        self.rate = torch.where(moving, cmd, self.rate)
+        # Integrate signed error with finite memory so a miss early in a
+        # sustained turn cannot incentivize a late burst to catch up.
+        prior = torch.where(restart, 0., self.error)
+        self.error = torch.where(moving, prior * math.exp(-dt / .7) + cmd * dt, prior) - delta
+        self.recoil = torch.where(moving, 0., self.recoil + delta)
+        scale = .045 + .18 * self.rate.abs()
+        fine = (1. - (self.rate.abs() - .5).clamp_min(0.) / .35).clamp_min(0.)
+        # Charge both missing rotation and unwinding. Rewarding only the
+        # retained *fraction* lets a stationary policy score a perfect stop.
+        miss = (self.error.abs() / scale).clamp(max=2.)
+        undo = (self.recoil.abs() / .09).clamp(max=1.5)
+        return (self.release_age <= .7) * (fine * miss + .6 * undo)
+
+    def __call__(self, env):
+        cmd = env.command_manager.get_command("twist")[:, 2]
+        cost = self.update(env.scene["robot"].data.heading_w, cmd, env.step_dt)
+        for name, sign in (("left", 1.), ("right", -1.)):
+            mask = (cmd * sign >= .12) & (cmd * sign <= .5)
+            env.extras["log"][f"Metrics/fine_{name}_error_rad"] = (
+                (self.error.abs() * mask).sum() / mask.sum().clamp_min(1)
+            )
+        return cost
+
+
+class TurnStrideCost:
+    """At alternating touchdown, price rushed steps and too little net yaw."""
+
+    def __init__(self, cfg, env):
+        self.last = torch.zeros((env.num_envs, 2), device=env.device, dtype=torch.bool)
+        self.start = torch.zeros(env.num_envs, device=env.device)
+        self.elapsed = torch.zeros_like(self.start)
+        self.rate = torch.zeros_like(self.start)
+
+    def reset(self, env_ids=None):
+        ids = slice(None) if env_ids is None else env_ids
+        self.last[ids] = False
+        self.rate[ids] = 0.
+        self.elapsed[ids] = 0.
+
+    def update(self, landed, heading, cmd, dt):
+        # Exempt starts, short inputs, reversals and braking. Do not pay per
+        # touchdown: generating extra contacts cannot earn a bonus.
+        moving = cmd.abs() >= .50
+        keep = moving & (self.rate * cmd > 0.)
+        self.last &= keep[:, None]
+        self.elapsed = torch.where(keep, self.elapsed + dt, 0.)
+        self.rate.copy_(cmd)
+        one = landed.sum(1) == 1
+        pair = one & (landed & self.last.flip(1)).any(1)
+        advance = wrap_to_pi(heading - self.start) * cmd.sign()
+        rushed = ((.23 - self.elapsed) / .08).clamp(0., 1.)
+        short = (1. - advance / (.22 * cmd.abs()).clamp_min(.10)).clamp(0., 1.)
+        update = one & moving
+        self.last = torch.where(update[:, None], landed, self.last)
+        self.start = torch.where(update, heading, self.start)
+        self.elapsed.masked_fill_(update, 0.)
+        return pair * (rushed + short)
+
+    def __call__(self, env):
+        sensor = env.scene.sensors["feet_ground_contact"]
+        landed = sensor.compute_first_contact(dt=env.step_dt) & (sensor.data.last_air_time >= .06)
+        cmd = env.command_manager.get_command("twist")[:, 2]
+        return self.update(landed, env.scene["robot"].data.heading_w, cmd, env.step_dt)
+
+
+def turn_balance_cost(env):
+    """Leave normal sway alone. Price tilt early, especially on compliant ground."""
+    gravity = env.scene["robot"].data.projected_gravity_b
+    lean = torch.linalg.vector_norm(gravity[:, :2], dim=1)
+    margin = ((lean - math.sin(math.radians(8.))) / .22).clamp(0., 1.)
+    return margin.square() * (1. + .5 * env._turn_mat)
 
 
 class RelativeHeadingVelocityCommand(VelocityCommandCommandOnly):

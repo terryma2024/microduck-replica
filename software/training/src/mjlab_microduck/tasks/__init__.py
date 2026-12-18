@@ -81,6 +81,32 @@ from .microduck_turn_env_cfg import (
     MicroduckTurnRlCfg,
     make_microduck_turn_env_cfg,
 )
+from .microduck_turn_step_env_cfg import (
+    STEP_TURN_TASK,
+    MicroduckTurnStepRlCfg,
+    make_microduck_turn_step_env_cfg,
+)
+from .microduck_turn_fine_env_cfg import (
+    FINE_TURN_TASK,
+    MicroduckTurnFineRlCfg,
+    make_microduck_turn_fine_env_cfg,
+)
+
+register_mjlab_task(
+    task_id=FINE_TURN_TASK,
+    env_cfg=make_microduck_turn_fine_env_cfg(),
+    play_env_cfg=make_microduck_turn_fine_env_cfg(play=True),
+    rl_cfg=MicroduckTurnFineRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+register_mjlab_task(
+    task_id=STEP_TURN_TASK,
+    env_cfg=make_microduck_turn_step_env_cfg(),
+    play_env_cfg=make_microduck_turn_step_env_cfg(play=True),
+    rl_cfg=MicroduckTurnStepRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
 
 register_mjlab_task(
     task_id=TURN_TASK,
